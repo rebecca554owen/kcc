@@ -2781,8 +2781,8 @@ Parameter configuration is via `/proc/sys/net/kcc/` (sysctl, recommended) or `/s
 # Enable cross-connection bandwidth sharing
 echo 1 > /proc/sys/net/kcc/kcc_kf_enable
 
-# Set KCC Forwarding (KF) mode: 0=peak-tracking, 1=instant
-echo 0 > /proc/sys/net/kcc/kcc_kf_mode
+# Set KCC Forwarding (KF) mode: 0=instant, 1=peak-tracking
+echo 1 > /proc/sys/net/kcc/kcc_kf_mode
 
 # Set discount ratio (50% fair-share)
 echo 50 > /proc/sys/net/kcc/kcc_kf_discount_num
@@ -2854,7 +2854,7 @@ The default 50/100 (= 50% fair-share) discount is half the fair-share bandwidth 
 | Sysctl | Default | Description |
 |--------|---------|-------------|
 | `kcc_kf_enable` | 0 | Master enable for global estimated BDP injection |
-| `kcc_kf_mode` | 0 | KF mode: 0=peak-tracking, 1=instant (monotonic peak for init_bw) |
+| `kcc_kf_mode` | 0 | KF mode: 0=instant (default), 1=peak-tracking (monotonic peak for init_bw) |
 | `kcc_kf_discount_num` / `kcc_kf_discount_den` | 50 / 100 | Dessert-speed (% of fair-share BW) |
 | `kcc_probe_bw_up_limit` | 0 | Probe-up exit gated by app send state (0=off, 1=on) |
 | `kcc_drain_and_or_mode` | 1 | DRAIN exit gate: 0=OR(BBR-identical: drained OR timeout), 1=AND(default: drained AND 1RTT elapsed OR timeout) |
@@ -2869,7 +2869,7 @@ The default 50/100 (= 50% fair-share) discount is half the fair-share bandwidth 
 | `KCC_KF_Q_SHIFT` | 20 | Process noise shift (Q = 1 << shift) |
 | `KCC_KF_CHI2_NUM` / `KCC_KF_CHI2_DEN` | 384 / 100 | Chi-squared innovation gate (global KF bandwidth) |
 
-When `kcc_kf_mode` is 1 (instant), the init_bw for new connections uses the monotonically rising peak of the KF estimate (kf_x_steady) instead of the live estimate, which may have drifted downward since the last high-throughput connection. This prevents cold-start starvation on stable paths. The peak is reset to zero when the mode is disabled, giving a clean slate on re-enable.
+When `kcc_kf_mode` is 1 (peak-tracking), the init_bw for new connections uses the monotonically rising peak of the KF estimate (kf_x_steady) instead of the live estimate, which may have drifted downward since the last high-throughput connection. This prevents cold-start starvation on stable paths. The peak is reset to zero when the mode is disabled, giving a clean slate on re-enable.
 
 New connections seeded with the shared estimate begin at the dessert-speed pacing rate  --  bypassing the multi-RTT TCP-slow-start ramp-up characteristic of cold connections.
 
