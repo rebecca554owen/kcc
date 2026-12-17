@@ -6,7 +6,7 @@
 
 MODULE_NAME := tcp_kcc
 obj-m := $(MODULE_NAME).o
-VERSION ?= 2.0
+VERSION ?= 2.1
 
 # --------------------------------------------------------------------------
 # Configuration (may be overridden on command line or in environment)

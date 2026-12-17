@@ -3701,7 +3701,7 @@ static u32 kcc_tso_segs_goal(struct sock* sk)
     return min_t(u32, segs, KCC_TSO_MAX_SEGS);
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 static u32 kcc_tso_segs(struct sock* sk, unsigned int mss_now)
 {
     (void)mss_now;
@@ -3753,6 +3753,16 @@ KCC_KFUNC void kcc_cwnd_event(struct sock* sk, enum tcp_ca_event event)
             kcc->cycle_mstamp = tp->delivered_mstamp;
             kcc_set_pacing_rate(sk, kcc_bw(sk), BBR_UNIT);
         }
+
+        /* Keep the pre-idle max-bandwidth estimate live across the gap.
+         * The 10-round minmax window is fed only by non-app-limited samples,
+         * but after a long gap its timestamps are stale: a single low-rate
+         * sample then takes "val.t - s[2].t > win" and resets the window to
+         * the low value (cwnd collapses to 6-8 MSS; observed on idle mux
+         * carriers).  Re-anchor the window at the current round instead so
+         * the old max stays valid for another full window and the flow can
+         * use its real cwnd again. */
+        minmax_reset(&kcc->bw, kcc->rtt_cnt, kcc_max_bw(sk));
     }
 }
 
@@ -5677,7 +5687,10 @@ static struct tcp_congestion_ops tcp_kcc_cong_ops __read_mostly = {
     .undo_cwnd = kcc_undo_cwnd,
     .cwnd_event = kcc_cwnd_event,
     .ssthresh = kcc_ssthresh,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+    /* The per-connection "tso_segs" callback only exists from Linux 7.1 on.
+     * 7.0 (and everything older) exposes "min_tso_segs" instead, which has a
+     * different prototype and a different meaning. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
     .tso_segs = kcc_tso_segs,
 #else
     .min_tso_segs = kcc_min_tso_segs,
@@ -6071,5 +6084,5 @@ MODULE_AUTHOR("PPP PRIVATE NETWORK(TM) X");
 MODULE_AUTHOR("Original BBR: Van Jacobson, Neal Cardwell, Yuchung Cheng, "
     "Soheil Hassas Yeganeh (Google)");
 MODULE_LICENSE("Dual BSD/GPL");
-MODULE_DESCRIPTION("TCP KCC v2.0 - Geodesic congestion control with 3-component RTT model");
-MODULE_VERSION("2.0");
+MODULE_DESCRIPTION("TCP KCC v2.1 - Geodesic congestion control with 3-component RTT model");
+MODULE_VERSION("2.1");
