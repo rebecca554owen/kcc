@@ -687,9 +687,9 @@ class TestIdleBwWindowRecovery(unittest.TestCase):
 
     Production (dmit :2025): after ~3h of low-rate YouTube traffic the carriers
     went from cwnd ~400-560 to 6-39, with ss reporting bw=138800bps at
-    min_rtt~85ms.  KCC's kcc_cwnd_event sets idle_restart but the bandwidth
-    window is not re-anchored, so one non-app-limited low sample resets the
-    minmax window (Linux: val.t - s[2].t > win -> minmax_reset).
+    min_rtt~85ms.  A stale minmax window lets one non-app-limited low sample
+    reset it (Linux: val.t - s[2].t > win -> minmax_reset); idle re-anchor is
+    now armed once and rate-limited so repeated bursts cannot pin the peak.
     """
 
     RTT_US = 85000
@@ -723,18 +723,68 @@ class TestIdleBwWindowRecovery(unittest.TestCase):
         for t in range(1, 31):
             k.bw_window_update(t, hi, False)
         k.rtt_cnt = 60
-        k.idle_restart_bw_reanchor()        # the kcc_cwnd_event fix
-        k.bw_window_update(61, lo, False)
+        k.idle_tx_start()
+        self.assertEqual(k.idle_anchor_pending, 1)
+        # App-limited samples must not consume the pending anchor.
+        for t in range(61, 66):
+            k.bw_window_update(t, lo, True)
+        self.assertEqual(k.idle_anchor_pending, 1)
+        self.assertEqual(k.bw_window.get(), hi)
+        # First non-app-limited sample consumes it and keeps the pre-idle max.
+        k.bw_window_update(66, lo, False)
+        self.assertEqual(k.idle_anchor_pending, 0)
         self.assertGreaterEqual(k.bw_window.get(), hi)
         cwnd = k.cwnd_target(k.bw_window.get(), BBR_UNIT * 2)
         self.assertGreater(cwnd, 1000)
 
-    def test_c_source_idle_path_reanchors_the_window(self):
+    def test_capacity_drop_during_idle_converges_after_one_window(self):
+        k = Kcc(t_prop_us=self.RTT_US)
+        k.min_rtt_us = self.RTT_US
+        k.mode = MODE_PROBE_BW
+        hi = self._bw_unit(300_000_000)
+        lo = self._bw_unit(138_800)
+        for t in range(1, 31):
+            k.bw_window_update(t, hi, False)
+        k.rtt_cnt = 60
+        k.idle_tx_start()
+        k.bw_window_update(61, lo, False)   # re-anchor at 61
+        self.assertEqual(k.bw_window.get(), hi)
+        for t in range(62, 73):   # 11 rounds: age-out is strict (> win)
+            k.bw_window_update(t, lo, False)
+        self.assertEqual(k.bw_window.get(), lo,
+                         "stale peak must age out after one 10-round window")
+
+    def test_repeated_tx_start_bursts_cannot_pin_stale_peak(self):
+        k = Kcc(t_prop_us=self.RTT_US)
+        k.min_rtt_us = self.RTT_US
+        k.mode = MODE_PROBE_BW
+        hi = self._bw_unit(300_000_000)
+        lo = self._bw_unit(138_800)
+        for t in range(1, 31):
+            k.bw_window_update(t, hi, False)
+        # Capacity drops; bursty app-limited TX_START keeps firing while
+        # non-app-limited samples all report the lower rate.
+        for t in range(31, 80):
+            if t % 3 == 0:
+                k.rtt_cnt = t - 1
+                k.idle_tx_start()
+            k.bw_window_update(t, lo, False)
+        self.assertEqual(k.bw_window.get(), lo)
+
+    def test_c_source_idle_path_is_one_shot_and_resets_lt(self):
         src = read_source()
         start = src.index("KCC_KFUNC void kcc_cwnd_event")
         end = src.index("\n}", start)
-        self.assertIn("minmax_reset(&kcc->bw, kcc->rtt_cnt, kcc_max_bw(sk))",
-                      src[start:end])
+        ev = src[start:end]
+        self.assertIn("ext->idle_anchor_pending = 1;", ev)
+        self.assertNotIn("minmax_reset(&kcc->bw, kcc->rtt_cnt, kcc_max_bw(sk))", ev)
+        self.assertIn("kcc_reset_lt_bw_sampling(sk);", ev)
+        ub_start = src.index("static void kcc_update_bw")
+        ub_end = src.index("\n}", ub_start)
+        ub = src[ub_start:ub_end]
+        self.assertIn("minmax_reset(&kcc->bw, kcc->rtt_cnt,", ub)
+        self.assertIn("idle_anchor_pending", ub)
+        self.assertNotIn("idle_restart", src)
 
 
 if __name__ == "__main__":

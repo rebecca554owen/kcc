@@ -156,6 +156,8 @@ class Kcc:
         self.has_seen_rtt = 0
         self.default_rtt = False   # True = min_rtt is the 1ms placeholder
         self.bw_window = MinmaxWindow()
+        self.idle_anchor_rtt = -KCC_BW_RT_CYCLE_LEN
+        self.idle_anchor_pending = 0
 
     # ---------- kcc_update ----------
     def update(self, rtt_us: int):
@@ -463,13 +465,23 @@ class Kcc:
         if 0 <= rtt_us < self.round_rtt_min:
             self.round_rtt_min = rtt_us
 
-    # ---------- kcc_update_bw minmax window (tcp_kcc.c:4355) ----------
+    # ---------- kcc_update_bw minmax window (tcp_kcc.c:4380) ----------
     def bw_window_update(self, t: int, bw_seg_us: int, is_app_limited: bool) -> int:
+        self.rtt_cnt = t
         prev_max = self.bw_window.get()
+        if self.idle_anchor_pending and not is_app_limited:
+            self.idle_anchor_pending = 0
+            self.idle_anchor_rtt = self.rtt_cnt
+            if not self.lt_use_bw and prev_max:
+                self.bw_window.reset(self.rtt_cnt, prev_max)
         if not is_app_limited or bw_seg_us >= prev_max:
             self.bw_window.running_max(KCC_BW_RT_CYCLE_LEN, t, bw_seg_us)
         return self.bw_window.get()
 
-    # ---------- kcc_cwnd_event idle re-anchor (tcp_kcc.c fix) ----------
-    def idle_restart_bw_reanchor(self) -> int:
-        return self.bw_window.reset(self.rtt_cnt, self.bw_window.get())
+    # ---------- kcc_cwnd_event idle arm (tcp_kcc.c:3765) ----------
+    def idle_tx_start(self) -> None:
+        if self.lt_use_bw:
+            return
+        if (not self.idle_anchor_pending and
+                self.rtt_cnt - self.idle_anchor_rtt >= KCC_BW_RT_CYCLE_LEN):
+            self.idle_anchor_pending = 1
