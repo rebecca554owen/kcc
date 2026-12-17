@@ -3178,6 +3178,14 @@ struct kcc_ext {
      struct list_head kcc_node;
     /* [K] weak back-reference to owning TCP socket for seq_file iterator */
     struct sock* sk;
+
+    /* [T_queue] one-shot idle re-anchor state.  CA_EVENT_TX_START only arms
+     * a pending re-anchor; the first non-app-limited sample after resume
+     * resets the minmax window once.  idle_anchor_rtt rate-limits re-arming
+     * to one per bandwidth window so repeated app-limited bursts cannot pin
+     * a stale peak indefinitely. */
+    u32 idle_anchor_rtt;
+    u32 idle_anchor_pending;
 };
 /*
  * CONCURRENCY & SAFETY MODEL:
@@ -3218,7 +3226,6 @@ struct kcc {
         u32 mode : 2;                             /* [T_queue] 0=STARTUP, 1=PROBE_BW, 2=DRAIN */
         u32 prev_ca_state : 3;                    /* [K] last TCP CA state before recovery; cwnd save/restore */
         u32 round_start : 1;                      /* [T_queue] 1=ACK begins a new round-trip; per-round updates */
-        u32 idle_restart : 1;                     /* [T_queue] 1=flow was app-limited; restart logic */
         u32 packet_conservation : 1;              /* [K] 1=in recovery; cwnd=flightsize */
         u32 lt_is_sampling : 1;                   /* [T_noise] 1=collecting LT BW samples; policer-detection mode */
         u32 lt_rtt_cnt : 8;                       /* [T_noise] RTT counter for LT-BW sampling (0..255; KCC_LT_BW_MAX_RTTS=48) */
@@ -3228,7 +3235,7 @@ struct kcc {
         u32 full_bw_cnt : 2;                      /* [T_prop] rounds without large BW gains (0..3) */
         u32 locked : 1;                           /* [T_prop] 1=min_rtt locked at extreme (<5ms observed): G3 step detection disabled until sustained >=7.5ms evidence */
         u32 locked_high_cnt : 3;                  /* [T_prop] consecutive rounds >=7.5ms while locked; releases the lock at 7 */
-        u32 __pad : 2;                            /* spare */
+        u32 __pad : 3;                            /* spare */
     };
 
     struct {
@@ -3394,6 +3401,9 @@ void kcc_main(struct sock* sk, const struct rate_sample* rs);
 /* [K][T_prop][T_queue][T_noise] forward: per-ACK model update */
 static void kcc_update_model(struct sock* sk, const struct rate_sample* rs,
     struct kcc_ext* ext);
+
+/* [T_noise] forward: drop a stale LT-BW sampling interval on idle */
+static void kcc_reset_lt_bw_sampling(struct sock* sk);
 
 /* [T_queue] forward: apply cwnd gain caps */
 static void kcc_apply_cwnd_constraints(struct sock* sk, struct kcc_ext* ext);
@@ -3738,10 +3748,21 @@ KCC_KFUNC void kcc_cwnd_event(struct sock* sk, enum tcp_ca_event event)
     struct kcc* kcc = (struct kcc*)inet_csk_ca(sk);
     if (event == CA_EVENT_TX_START && tp->app_limited) {
         struct kcc_ext* ext = kcc_ext_get(sk);
-        kcc->idle_restart = 1;
         if (ext) {
             ext->ack_epoch_mstamp = tp->tcp_mstamp;
             ext->ack_epoch_acked = 0;
+            /* Arm a one-shot re-anchor for the first non-app-limited
+             * sample after idle.  Do not reset the minmax window here:
+             * app-limited request bursts fire TX_START repeatedly and
+             * re-stamping on every burst would pin a stale peak forever.
+             * At most one arm per bandwidth window preserves the pre-idle
+             * peak across a real idle while still allowing a genuinely
+             * lower path capacity to age it out. */
+            if (!kcc->lt_use_bw && !ext->idle_anchor_pending &&
+                (u32)(kcc->rtt_cnt - ext->idle_anchor_rtt) >=
+                    KCC_BW_RT_CYCLE_LEN) {
+                ext->idle_anchor_pending = 1;
+            }
         }
 
         if (kcc->mode == KCC_MODE_PROBE_BW) {
@@ -3754,15 +3775,10 @@ KCC_KFUNC void kcc_cwnd_event(struct sock* sk, enum tcp_ca_event event)
             kcc_set_pacing_rate(sk, kcc_bw(sk), BBR_UNIT);
         }
 
-        /* Keep the pre-idle max-bandwidth estimate live across the gap.
-         * The 10-round minmax window is fed only by non-app-limited samples,
-         * but after a long gap its timestamps are stale: a single low-rate
-         * sample then takes "val.t - s[2].t > win" and resets the window to
-         * the low value (cwnd collapses to 6-8 MSS; observed on idle mux
-         * carriers).  Re-anchor the window at the current round instead so
-         * the old max stays valid for another full window and the flow can
-         * use its real cwnd again. */
-        minmax_reset(&kcc->bw, kcc->rtt_cnt, kcc_max_bw(sk));
+        /* An idle gap must not be folded into an LT-BW sampling interval.
+         * Drop a half-collected sample; leave an active lt_bw ceiling alone. */
+        if (!kcc->lt_use_bw && kcc->lt_is_sampling)
+            kcc_reset_lt_bw_sampling(sk);
     }
 }
 
@@ -4362,6 +4378,18 @@ static void kcc_update_bw(struct sock* sk, const struct rate_sample* rs)
      */
     {
         u64 prev_max = (u64)kcc_max_bw(sk);
+        struct kcc_ext* ext = kcc_ext_get(sk);
+
+        /* First non-app-limited sample after idle: re-anchor the stale
+         * minmax window to the pre-idle max once, then let normal window
+         * aging handle genuinely lower capacity. */
+        if (ext && ext->idle_anchor_pending && !rs->is_app_limited) {
+            ext->idle_anchor_pending = 0;
+            ext->idle_anchor_rtt = kcc->rtt_cnt;
+            if (!kcc->lt_use_bw && prev_max)
+                minmax_reset(&kcc->bw, kcc->rtt_cnt,
+                    (u32)min_t(u64, prev_max, U32_MAX));
+        }
         if (!rs->is_app_limited || bw >= prev_max) {
             minmax_running_max(&kcc->bw, KCC_BW_RT_CYCLE_LEN, kcc->rtt_cnt,
                 (u32)min_t(u64, bw, U32_MAX));
@@ -4878,10 +4906,6 @@ g3_done:
         else {
             kcc->srtt_guard_cnt = 0;
         }
-    }
-
-    if (rs->delivered > 0) {
-        kcc->idle_restart = 0;
     }
 
     /* Downward path-change detection on the per-round statistic.
@@ -5528,7 +5552,6 @@ KCC_KFUNC void kcc_init(struct sock* sk)
     kcc_init_pacing_rate_from_rtt(sk);
 
     kcc->round_start = 0;
-    kcc->idle_restart = 0;
     kcc->full_bw_reached = 0;
     kcc->full_bw = 0;
     kcc->full_bw_cnt = 0;
@@ -5580,6 +5603,8 @@ KCC_KFUNC void kcc_init(struct sock* sk)
         ext->ack_epoch_mstamp = tcp_sk(sk)->tcp_mstamp;
         ext->x_est = 0;
         ext->sample_cnt = 0;
+        ext->idle_anchor_rtt = kcc->rtt_cnt - KCC_BW_RT_CYCLE_LEN;
+        ext->idle_anchor_pending = 0;
         ext->sk = sk;
 
         INIT_LIST_HEAD(&ext->kcc_node);
@@ -6084,5 +6109,5 @@ MODULE_AUTHOR("PPP PRIVATE NETWORK(TM) X");
 MODULE_AUTHOR("Original BBR: Van Jacobson, Neal Cardwell, Yuchung Cheng, "
     "Soheil Hassas Yeganeh (Google)");
 MODULE_LICENSE("Dual BSD/GPL");
-MODULE_DESCRIPTION("TCP KCC v2.1 - Geodesic congestion control with 3-component RTT model");
-MODULE_VERSION("2.1");
+MODULE_DESCRIPTION("TCP KCC v2.2 - Geodesic congestion control with 3-component RTT model");
+MODULE_VERSION("2.2");

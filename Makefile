@@ -1,12 +1,12 @@
 # ----------------------------------------------------------------------------
 # Kernel Module Makefile - tcp_kcc
-# Version: 2.0
+# Version: 2.2
 # Supports: build, clean, install, uninstall, load, unload, modload, sign, status, dkms-help
 # ----------------------------------------------------------------------------
 
 MODULE_NAME := tcp_kcc
 obj-m := $(MODULE_NAME).o
-VERSION ?= 2.1
+VERSION ?= 2.2
 
 # --------------------------------------------------------------------------
 # Configuration (may be overridden on command line or in environment)
@@ -25,16 +25,12 @@ SIGN_FILE ?= $(KERNELDIR)/scripts/sign-file
 RMFLAGS ?=
 
 # --------------------------------------------------------------------------
-# Resolve kernel release safely
+# Resolve kernel release safely: match the running kernel's module tree.
+# Distro kernels append a local suffix (e.g. 6.18.18.c1274-trim) that
+# `make kernelrelease` from the headers tree may omit, so prefer uname -r
+# and allow an explicit KERNEL_RELEASE override for cross/offline installs.
 # --------------------------------------------------------------------------
-KERNEL_RELEASE := $(shell \
-    if [ -d "$(KERNELDIR)" ]; then \
-        "$(MAKE)" -s -C "$(KERNELDIR)" kernelrelease 2>/dev/null; \
-    fi)
-ifeq ($(KERNEL_RELEASE),)
-  KERNEL_RELEASE := $(shell uname -r)
-  $(warning Kernel release from build tree empty or failed, using running kernel $(KERNEL_RELEASE))
-endif
+KERNEL_RELEASE ?= $(shell uname -r)
 
 # --------------------------------------------------------------------------
 # Helper: find the locally built module file (may be .ko, .ko.gz, .ko.xz, etc.)
@@ -120,6 +116,7 @@ install: all
 	@set -e; \
 	echo "Installing module..."; \
 	$(MAKE) -C "$(KERNELDIR)" M="$(CURDIR)" modules_install \
+		KERNELRELEASE="$(KERNEL_RELEASE)" \
 		INSTALL_MOD_DIR="$(INSTALL_MOD_DIR)" \
 		INSTALL_MOD_PATH="$(INSTALL_MOD_PATH)"; \
 	target_dir="$(INSTALL_MOD_PATH)/lib/modules/$(KERNEL_RELEASE)/$(INSTALL_MOD_DIR)"; \
