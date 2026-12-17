@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 test_kcc.py -- TDD suite for the KCC fixes.
 
@@ -680,6 +680,61 @@ class TestP25TsoDirection(unittest.TestCase):
         self.assertEqual(k.min_tso_segs(100_000, 5000), 1)
         self.assertEqual(k.min_tso_segs(1_000_000, 0), 2)
         self.assertEqual(k.min_tso_segs(1_000_000, 5000), 2)
+
+
+class TestIdleBwWindowRecovery(unittest.TestCase):
+    """After a low-traffic period a stale 10-round minmax window collapses cwnd.
+
+    Production (dmit :2025): after ~3h of low-rate YouTube traffic the carriers
+    went from cwnd ~400-560 to 6-39, with ss reporting bw=138800bps at
+    min_rtt~85ms.  KCC's kcc_cwnd_event sets idle_restart but the bandwidth
+    window is not re-anchored, so one non-app-limited low sample resets the
+    minmax window (Linux: val.t - s[2].t > win -> minmax_reset).
+    """
+
+    RTT_US = 85000
+
+    @staticmethod
+    def _bw_unit(bps: int, mss: int = 1448) -> int:
+        return int(bps * (1 << 24) / (mss * 8 * 1_000_000))
+
+    def test_without_reanchor_reproduces_production_cwnd_collapse(self):
+        k = Kcc(t_prop_us=self.RTT_US)
+        k.min_rtt_us = self.RTT_US
+        k.mode = MODE_PROBE_BW
+        hi = self._bw_unit(300_000_000)
+        lo = self._bw_unit(138_800)
+        for t in range(1, 31):
+            k.bw_window_update(t, hi, False)
+        self.assertEqual(k.bw_window.get(), hi)
+        # 30 low-rate rounds advance rtt_cnt but app-limited samples do not feed
+        k.rtt_cnt = 60
+        k.bw_window_update(61, lo, False)   # non-app-limited low sample after the gap
+        self.assertEqual(k.bw_window.get(), lo)
+        cwnd = k.cwnd_target(k.bw_window.get(), BBR_UNIT * 2)
+        self.assertLess(cwnd, 40, f"expected production-like collapsed cwnd, got {cwnd}")
+
+    def test_idle_reanchor_keeps_pre_idle_max_bandwidth_and_cwnd(self):
+        k = Kcc(t_prop_us=self.RTT_US)
+        k.min_rtt_us = self.RTT_US
+        k.mode = MODE_PROBE_BW
+        hi = self._bw_unit(300_000_000)
+        lo = self._bw_unit(138_800)
+        for t in range(1, 31):
+            k.bw_window_update(t, hi, False)
+        k.rtt_cnt = 60
+        k.idle_restart_bw_reanchor()        # the kcc_cwnd_event fix
+        k.bw_window_update(61, lo, False)
+        self.assertGreaterEqual(k.bw_window.get(), hi)
+        cwnd = k.cwnd_target(k.bw_window.get(), BBR_UNIT * 2)
+        self.assertGreater(cwnd, 1000)
+
+    def test_c_source_idle_path_reanchors_the_window(self):
+        src = read_source()
+        start = src.index("KCC_KFUNC void kcc_cwnd_event")
+        end = src.index("\n}", start)
+        self.assertIn("minmax_reset(&kcc->bw, kcc->rtt_cnt, kcc_max_bw(sk))",
+                      src[start:end])
 
 
 if __name__ == "__main__":

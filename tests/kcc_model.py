@@ -65,8 +65,44 @@ KCC_DRAIN_GAIN = BBR_UNIT * 1000 // 2885
 KCC_FULL_BW_THRESH = 320
 KCC_FULL_BW_CNT = 3
 KCC_CYCLE_LEN = 8
+KCC_BW_RT_CYCLE_LEN = 10
 
 MODE_STARTUP, MODE_PROBE_BW, MODE_DRAIN = 0, 1, 2
+
+
+class MinmaxWindow:
+    """Mirror Linux lib/minmax.c minmax_running_max / minmax_reset."""
+
+    def __init__(self):
+        self.s = [[0, 0], [0, 0], [0, 0]]
+
+    def get(self) -> int:
+        return self.s[0][1]
+
+    def reset(self, t: int, meas: int) -> int:
+        self.s = [[t, meas], [t, meas], [t, meas]]
+        return meas
+
+    def _subwin_update(self, win: int, t: int, v: int) -> int:
+        dt = t - self.s[0][0]
+        if dt > win:
+            self.s[0], self.s[1], self.s[2] = self.s[1], self.s[2], [t, v]
+            if t - self.s[0][0] > win:
+                self.s[0], self.s[1], self.s[2] = self.s[1], self.s[2], [t, v]
+        elif self.s[1][0] == self.s[0][0] and dt > win // 4:
+            self.s[1] = self.s[2] = [t, v]
+        elif self.s[2][0] == self.s[1][0] and dt > win // 2:
+            self.s[2] = [t, v]
+        return self.s[0][1]
+
+    def running_max(self, win: int, t: int, meas: int) -> int:
+        if meas >= self.s[0][1] or t - self.s[2][0] > win:
+            return self.reset(t, meas)
+        if meas >= self.s[1][1]:
+            self.s[1] = self.s[2] = [t, meas]
+        elif meas >= self.s[2][1]:
+            self.s[2] = [t, meas]
+        return self._subwin_update(win, t, meas)
 
 
 class Ext:
@@ -119,6 +155,7 @@ class Kcc:
         self.g3_fires = []
         self.has_seen_rtt = 0
         self.default_rtt = False   # True = min_rtt is the 1ms placeholder
+        self.bw_window = MinmaxWindow()
 
     # ---------- kcc_update ----------
     def update(self, rtt_us: int):
@@ -425,3 +462,14 @@ class Kcc:
     def sample_round_min(self, rtt_us: int):
         if 0 <= rtt_us < self.round_rtt_min:
             self.round_rtt_min = rtt_us
+
+    # ---------- kcc_update_bw minmax window (tcp_kcc.c:4355) ----------
+    def bw_window_update(self, t: int, bw_seg_us: int, is_app_limited: bool) -> int:
+        prev_max = self.bw_window.get()
+        if not is_app_limited or bw_seg_us >= prev_max:
+            self.bw_window.running_max(KCC_BW_RT_CYCLE_LEN, t, bw_seg_us)
+        return self.bw_window.get()
+
+    # ---------- kcc_cwnd_event idle re-anchor (tcp_kcc.c fix) ----------
+    def idle_restart_bw_reanchor(self) -> int:
+        return self.bw_window.reset(self.rtt_cnt, self.bw_window.get())
