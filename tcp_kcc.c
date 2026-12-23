@@ -3186,6 +3186,15 @@ struct kcc_ext {
      * a stale peak indefinitely. */
     u32 idle_anchor_rtt;
     u32 idle_anchor_pending;
+
+    /* [T_queue] bandwidth-window clock: advances once per round that
+     * actually feeds the minmax bandwidth window.  App-limited rounds skip
+     * the window update and must not age/poison its timestamps; otherwise a
+     * low-rate period lets one non-app-limited sample reset max_bw to a
+     * low value and collapses pacing/cwnd (production dmit carrier collapse).
+     */
+    u32 bw_clock;
+    u32 bw_clock_rtt;
 };
 /*
  * CONCURRENCY & SAFETY MODEL:
@@ -4379,19 +4388,34 @@ static void kcc_update_bw(struct sock* sk, const struct rate_sample* rs)
     {
         u64 prev_max = (u64)kcc_max_bw(sk);
         struct kcc_ext* ext = kcc_ext_get(sk);
+        bool bw_sample_accepted = !rs->is_app_limited || bw >= prev_max;
+        u32 bw_t = kcc->rtt_cnt;
 
-        /* First non-app-limited sample after idle: re-anchor the stale
-         * minmax window to the pre-idle max once, then let normal window
-         * aging handle genuinely lower capacity. */
-        if (ext && ext->idle_anchor_pending && !rs->is_app_limited) {
-            ext->idle_anchor_pending = 0;
-            ext->idle_anchor_rtt = kcc->rtt_cnt;
-            if (!kcc->lt_use_bw && prev_max)
-                minmax_reset(&kcc->bw, kcc->rtt_cnt,
-                    (u32)min_t(u64, prev_max, U32_MAX));
-        }
-        if (!rs->is_app_limited || bw >= prev_max) {
-            minmax_running_max(&kcc->bw, KCC_BW_RT_CYCLE_LEN, kcc->rtt_cnt,
+        if (bw_sample_accepted) {
+            /* Advance the bandwidth-window clock once per round that really
+             * feeds minmax. App-limited rounds advance rtt_cnt but skip the
+             * bandwidth update; using rtt_cnt as the window timestamp lets
+             * those skipped rounds age out the pre-idle peak and lets a single
+             * low non-app-limited sample collapse max_bw. */
+            if (ext) {
+                if (ext->bw_clock_rtt != kcc->rtt_cnt) {
+                    ext->bw_clock_rtt = kcc->rtt_cnt;
+                    ext->bw_clock++;
+                }
+                bw_t = ext->bw_clock;
+            }
+
+            /* First non-app-limited sample after idle: re-anchor the stale
+             * minmax window to the pre-idle max once, then let normal window
+             * aging handle genuinely lower capacity. */
+            if (ext && ext->idle_anchor_pending && !rs->is_app_limited) {
+                ext->idle_anchor_pending = 0;
+                ext->idle_anchor_rtt = kcc->rtt_cnt;
+                if (!kcc->lt_use_bw && prev_max)
+                    minmax_reset(&kcc->bw, bw_t,
+                        (u32)min_t(u64, prev_max, U32_MAX));
+            }
+            minmax_running_max(&kcc->bw, KCC_BW_RT_CYCLE_LEN, bw_t,
                 (u32)min_t(u64, bw, U32_MAX));
         }
     }
@@ -5605,6 +5629,8 @@ KCC_KFUNC void kcc_init(struct sock* sk)
         ext->sample_cnt = 0;
         ext->idle_anchor_rtt = kcc->rtt_cnt - KCC_BW_RT_CYCLE_LEN;
         ext->idle_anchor_pending = 0;
+        ext->bw_clock = 0;
+        ext->bw_clock_rtt = kcc->rtt_cnt;
         ext->sk = sk;
 
         INIT_LIST_HEAD(&ext->kcc_node);
@@ -5928,7 +5954,7 @@ static int kcc_status_show(struct seq_file* m, void* v)
         seq_printf(m, "\n[Connections] "
             "(ident                                                                               "
             "min_rtt     mode      p_est       samp        x_est                 "
-            "qdelay      rqdelay     jitter      ecn%%        lt)\n");
+            "qdelay      rqdelay     jitter      ecn%%        lt  bwclk  bwcrtt)\n");
         seq_printf(m,
             "-------------------------------------------------------------------------------------------------- "
             "----------- --------- ----------- ----------- --------------------- "
@@ -5960,7 +5986,7 @@ static int kcc_status_show(struct seq_file* m, void* v)
         }
 
         seq_printf(m,
-            "%-98s %-11u %-9s %-11u %-11u %-21llu %-11u %-11u %-11u %-11u %-3u\n",
+            "%-98s %-11u %-9s %-11u %-11u %-21llu %-11u %-11u %-11u %-11u %-3u %-6u %-6u\n",
             ident,
             kcc->min_rtt_us,
             kcc->mode == KCC_MODE_STARTUP ? "STARTUP" :
@@ -5974,7 +6000,9 @@ static int kcc_status_show(struct seq_file* m, void* v)
             ? (kcc->prev_round_rtt_min - kcc->min_rtt_us) : 0,
             ext->jitter_ewma,
             (ext->ecn_ewma * KCC_PCT_BASE) >> BBR_SCALE,
-            kcc->lt_use_bw);
+            kcc->lt_use_bw,
+            ext->bw_clock,
+            ext->bw_clock_rtt);
     }
 
     return 0;
@@ -6109,5 +6137,5 @@ MODULE_AUTHOR("PPP PRIVATE NETWORK(TM) X");
 MODULE_AUTHOR("Original BBR: Van Jacobson, Neal Cardwell, Yuchung Cheng, "
     "Soheil Hassas Yeganeh (Google)");
 MODULE_LICENSE("Dual BSD/GPL");
-MODULE_DESCRIPTION("TCP KCC v2.2 - Geodesic congestion control with 3-component RTT model");
-MODULE_VERSION("2.2");
+MODULE_DESCRIPTION("TCP KCC v2.3 - Geodesic congestion control with 3-component RTT model");
+MODULE_VERSION("2.3");

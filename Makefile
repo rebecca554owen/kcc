@@ -1,12 +1,12 @@
 # ----------------------------------------------------------------------------
 # Kernel Module Makefile - tcp_kcc
-# Version: 2.2
+# Version: 2.3
 # Supports: build, clean, install, uninstall, load, unload, modload, sign, status, dkms-help
 # ----------------------------------------------------------------------------
 
 MODULE_NAME := tcp_kcc
 obj-m := $(MODULE_NAME).o
-VERSION ?= 2.2
+VERSION ?= 2.3
 
 # --------------------------------------------------------------------------
 # Configuration (may be overridden on command line or in environment)

@@ -771,6 +771,44 @@ class TestIdleBwWindowRecovery(unittest.TestCase):
             k.bw_window_update(t, lo, False)
         self.assertEqual(k.bw_window.get(), lo)
 
+    def test_bw_clock_prevents_collapse_after_long_app_limited_period(self):
+        k = Kcc(t_prop_us=self.RTT_US)
+        k.min_rtt_us = self.RTT_US
+        k.mode = MODE_PROBE_BW
+        hi = self._bw_unit(300_000_000)
+        lo = self._bw_unit(138_800)
+        for t in range(1, 31):
+            k.bw_window_update_clock(t, hi, False)
+        self.assertEqual(k.bw_window.get(), hi)
+        # 100 app-limited rounds advance rtt_cnt but skip minmax; with the old
+        # rtt_cnt timestamp the next low sample reset the stale window.
+        for t in range(31, 131):
+            k.bw_window_update_clock(t, lo, True)
+        self.assertEqual(k.bw_window.get(), hi)
+        self.assertEqual(k.bw_clock, 30)
+        # First non-app-limited low sample only advances bw_clock by one:
+        # pre-idle peak is preserved, cwnd stays large.
+        k.bw_window_update_clock(131, lo, False)
+        self.assertEqual(k.bw_window.get(), hi)
+        self.assertEqual(k.bw_clock, 31)
+        cwnd = k.cwnd_target(k.bw_window.get(), BBR_UNIT * 2)
+        self.assertGreater(cwnd, 1000)
+        # Genuine capacity drop still converges after one 10-round window of
+        # accepted low samples.
+        for t in range(132, 144):
+            k.bw_window_update_clock(t, lo, False)
+        self.assertEqual(k.bw_window.get(), lo)
+
+    def test_c_source_uses_bw_clock_for_minmax_window(self):
+        src = read_source()
+        self.assertIn("ext->bw_clock_rtt", src)
+        self.assertIn("ext->bw_clock++", src)
+        ub_start = src.index("static void kcc_update_bw")
+        ub_end = src.index("\n}", ub_start)
+        ub = src[ub_start:ub_end]
+        self.assertIn("minmax_running_max(&kcc->bw, KCC_BW_RT_CYCLE_LEN, bw_t,", ub)
+        self.assertIn("minmax_reset(&kcc->bw, bw_t,", ub)
+
     def test_c_source_idle_path_is_one_shot_and_resets_lt(self):
         src = read_source()
         start = src.index("KCC_KFUNC void kcc_cwnd_event")
@@ -782,7 +820,7 @@ class TestIdleBwWindowRecovery(unittest.TestCase):
         ub_start = src.index("static void kcc_update_bw")
         ub_end = src.index("\n}", ub_start)
         ub = src[ub_start:ub_end]
-        self.assertIn("minmax_reset(&kcc->bw, kcc->rtt_cnt,", ub)
+        self.assertIn("minmax_reset(&kcc->bw, bw_t,", ub)
         self.assertIn("idle_anchor_pending", ub)
         self.assertNotIn("idle_restart", src)
 

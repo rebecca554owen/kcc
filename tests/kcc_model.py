@@ -158,6 +158,8 @@ class Kcc:
         self.bw_window = MinmaxWindow()
         self.idle_anchor_rtt = -KCC_BW_RT_CYCLE_LEN
         self.idle_anchor_pending = 0
+        self.bw_clock = 0
+        self.bw_clock_rtt = 0
 
     # ---------- kcc_update ----------
     def update(self, rtt_us: int):
@@ -475,6 +477,26 @@ class Kcc:
             if not self.lt_use_bw and prev_max:
                 self.bw_window.reset(self.rtt_cnt, prev_max)
         if not is_app_limited or bw_seg_us >= prev_max:
+            self.bw_window.running_max(KCC_BW_RT_CYCLE_LEN, t, bw_seg_us)
+        return self.bw_window.get()
+
+    def bw_window_update_clock(self, rtt_cnt: int, bw_seg_us: int, is_app_limited: bool) -> int:
+        """Mirror fixed kcc_update_bw: minmax time advances only on accepted
+        (non-app-limited or >= prev_max) rounds, never on skipped app-limited
+        rounds, so app-limited traffic cannot make the window stale."""
+        self.rtt_cnt = rtt_cnt
+        prev_max = self.bw_window.get()
+        accepted = (not is_app_limited) or bw_seg_us >= prev_max
+        if accepted:
+            if self.bw_clock_rtt != rtt_cnt:
+                self.bw_clock_rtt = rtt_cnt
+                self.bw_clock += 1
+            t = self.bw_clock
+            if self.idle_anchor_pending and not is_app_limited:
+                self.idle_anchor_pending = 0
+                self.idle_anchor_rtt = rtt_cnt
+                if not self.lt_use_bw and prev_max:
+                    self.bw_window.reset(t, prev_max)
             self.bw_window.running_max(KCC_BW_RT_CYCLE_LEN, t, bw_seg_us)
         return self.bw_window.get()
 
