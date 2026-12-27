@@ -323,6 +323,42 @@ class TestP12AggThreshold(unittest.TestCase):
         self.assertIn("path_rtt = min_t(u32, path_rtt,", src,
                       "agg gate only looks at min_rtt; G3/delayed ACKs can raise it and wrongly enable aggregation")
 
+    def test_agg_gate_threshold_is_module_param(self):
+        src = read_source()
+        self.assertIn("static int kcc_fast_only_thresh_us = KCC_FAST_ONLY_THRESH_US;", src)
+        self.assertIn("kp->arg == &kcc_fast_only_thresh_us", src)
+        self.assertIn("module_param_cb(kcc_fast_only_thresh_us", src)
+        self.assertIn("path_rtt >= (u32)kcc_fast_only_thresh_us", src)
+
+    def test_agg_gate_zero_threshold_enables_on_low_rtt_path(self):
+        k = Kcc(t_prop_us=1000)
+        k.min_rtt_us = 1000
+        k.full_bw_reached = True
+        k.ext.extra_acked[0] = 10
+        bw = 1 << 24
+        base = k.cwnd_target_with_agg(bw, BBR_UNIT * 2, path_rtt=1000, fast_only_thresh_us=7500)
+        off = k.cwnd_target_with_agg(bw, BBR_UNIT * 2, path_rtt=1000, fast_only_thresh_us=0)
+        self.assertEqual(base, k.cwnd_target(bw, BBR_UNIT * 2))
+        self.assertGreater(off, base)
+
+
+class TestP17ExpectedAckedOverflow(unittest.TestCase):
+    """P17: expected_acked must saturate to U32_MAX instead of wrapping."""
+
+    def test_c_source_guards_multiplication_overflow(self):
+        src = read_source()
+        start = src.index("static void kcc_update_ack_aggregation")
+        end = src.index("\n}", start)
+        body = src[start:end]
+        self.assertIn("epoch_us > (~(u64)0) / bw_val", body)
+        self.assertIn("expected_acked = U32_MAX;", body)
+
+    def test_model_saturates_on_overflow(self):
+        u64_max = (1 << 64) - 1
+        bw_val = u64_max // 1000 + 1
+        self.assertEqual(Kcc.expected_acked(bw_val, 1000), 0xFFFFFFFF)
+        self.assertEqual(Kcc.expected_acked(1 << 24, 1000), 1000)
+
 
 class TestP14TsoJitter(unittest.TestCase):
     """P14 (F25): high jitter must shorten bursts (raise the threshold)."""

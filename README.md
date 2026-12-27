@@ -2536,8 +2536,10 @@ not persistent memory).
 `bw x 100ms`. Applied ONCE in `kcc_set_cwnd` (BBRv3: `target_cwnd = bdp +
 ack_aggregation_cwnd`).
 
-**Gating** (KCC-specific, data-driven): only enabled when
-`min_rtt >= KCC_FAST_ONLY_THRESH_US` (7.5ms). On low-latency paths (<7.5ms)
+**Gating** (configurable): only enabled when
+`path_rtt >= kcc_fast_only_thresh_us` (default 7500 µs =
+`KCC_FAST_ONLY_THRESH_US`; 0 disables the gate). `path_rtt` is the lower of
+`min_rtt` and the geodesic estimate `x_est`. On low-latency paths (<7.5ms)
 ACK silence << RTT, the pipe self-heals and compensation is pure cwnd
 inflation (user-verified on a 1ms internal link: compensation off = 0 Retr @
 840 Mbps; BBR with compensation = 736 Retr; KCC's removed double-compensation
@@ -2545,6 +2547,15 @@ FSM layer = 2531-3884 Retr, cwnd inflated to 100x BDP). On international links
 (50-250ms, KCC's target) compensation is necessary and `bw x 100ms` =
 0.5xBDP @ 200ms is sufficient — it only needs to cover the ack-silence window
 (<= 100ms physical), not the full RTT.
+
+The threshold is only a proxy for receiver ACK behaviour; whether aggregation
+exists depends on how the receiver coalesces ACKs (GRO, delayed ACK,
+byte-count ACK), not on the absolute RTT. For a low-RTT peer that still
+batches ACKs (one ACK per `rcv_mss` bytes, e.g. 1460-byte MSS, instead of one
+ACK per segment), set `kcc_fast_only_thresh_us=0` to enable compensation.
+G3 path-increase detection (`KCC_FAST_ONLY_THRESH_US` short-path lock release)
+intentionally keeps the compile-time 7.5ms constant; the parameter only
+affects the ACK aggregation gate.
 
 **Removed (was a structural error):** the confidence-FSM layer
 (`kcc_agg_cwnd_compensation`, historical-max `agg_extra_acked_max` +
@@ -2600,7 +2611,7 @@ target = BDP(bw, gain, ext) // base BDP
 target = quantization_budget(target) // TSO headroom + even-round
 if mode == PROBE_BW and cycle_idx == 0:
     target += KCC_PROBE_CWND_BONUS // probe-up cwnd headroom only
-if min_rtt >= KCC_FAST_ONLY_THRESH_US: // >=7.5ms (BBRv3 pattern, single)
+if path_rtt >= kcc_fast_only_thresh_us: // default 7500us (BBRv3 pattern, single); 0=off
     target += ack_agg_bonus // ACK aggregation compensation (bw*100ms cap)
 
 // cwnd progression
@@ -2858,7 +2869,8 @@ The default 50/100 (= 50% fair-share) discount is half the fair-share bandwidth 
 | `kcc_kf_discount_num` / `kcc_kf_discount_den` | 50 / 100 | Dessert-speed (% of fair-share BW) |
 | `kcc_probe_bw_up_limit` | 0 | Probe-up exit gated by app send state (0=off, 1=on) |
 | `kcc_drain_and_or_mode` | 1 | DRAIN exit gate: 0=OR(BBR-identical: drained OR timeout), 1=AND(default: drained AND 1RTT elapsed OR timeout) |
-| `kcc_extra_acked_gain` | 256 | ACK aggregation compensation gain (0=disable; enabled only when min_rtt >= 7.5ms) |
+| `kcc_extra_acked_gain` | 256 | ACK aggregation compensation gain (0=disable; enabled only when path_rtt >= kcc_fast_only_thresh_us) |
+| `kcc_fast_only_thresh_us` | 7500 | ACK aggregation min_rtt gate (us, [0,200000]); 0=gate off for low-RTT peers with batched ACKs; G3 keeps its own 7.5ms constant |
 
 **Compile-time constants** (configurable via `#define` in `tcp_kcc.c`):
 

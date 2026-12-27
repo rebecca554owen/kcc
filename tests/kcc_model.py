@@ -409,11 +409,31 @@ class Kcc:
         cwnd = (cwnd + 1) & ~1
         return cwnd
 
-    def cwnd_target(self, bw_seg_us: int, gain: int) -> int:
+    def cwnd_target(self, bw_seg_us: int, gain: int,
+                    path_rtt=None, fast_only_thresh_us: int = KCC_FAST_ONLY_THRESH_US,
+                    extra_acked_gain: int = BBR_UNIT) -> int:
         target = self.quantization_budget(self.bdp(bw_seg_us, gain))
         if self.mode == MODE_PROBE_BW and self.cycle_idx == 0:
             target += KCC_PROBE_CWND_BONUS
         return target
+
+    def ack_aggregation_gate(self, path_rtt: int, fast_only_thresh_us: int) -> bool:
+        return path_rtt >= fast_only_thresh_us
+
+    def cwnd_target_with_agg(self, bw_seg_us: int, gain: int, path_rtt: int,
+                             fast_only_thresh_us: int = KCC_FAST_ONLY_THRESH_US,
+                             extra_acked_gain: int = BBR_UNIT) -> int:
+        target = self.cwnd_target(bw_seg_us, gain)
+        if bw_seg_us > 0 and self.ack_aggregation_gate(path_rtt, fast_only_thresh_us):
+            target += self.ack_aggregation_cwnd(bw_seg_us, extra_acked_gain)
+        return target
+
+    @staticmethod
+    def expected_acked(bw_val: int, epoch_us: int) -> int:
+        u64_max = (1 << 64) - 1
+        if bw_val != 0 and epoch_us > u64_max // bw_val:
+            return 0xFFFFFFFF
+        return min((bw_val * epoch_us) >> BW_SCALE, 0xFFFFFFFF)
 
     def inflight(self, bw_seg_us: int, gain: int) -> int:
         return self.quantization_budget(self.bdp(bw_seg_us, gain))

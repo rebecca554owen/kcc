@@ -3077,6 +3077,7 @@ static int kcc_kf_discount_den = 100;
 static int kcc_probe_bw_up_limit = 0;
 static int kcc_drain_and_or_mode = 1;
 static int kcc_extra_acked_gain = BBR_UNIT;
+static int kcc_fast_only_thresh_us = KCC_FAST_ONLY_THRESH_US;
 static int kcc_ecn_enable = 0;
 static int kcc_ecn_backoff_num = 20;
 static int kcc_ecn_backoff_den = 100;
@@ -3322,6 +3323,9 @@ static int kcc_param_set_int(const char* val, const struct kernel_param* kp)
         else if (kp->arg == &kcc_extra_acked_gain) {
             *p = clamp(*p, 0, 1024);
         }
+        else if (kp->arg == &kcc_fast_only_thresh_us) {
+            *p = clamp(*p, 0, 200000);
+        }
         else if (kp->arg == &kcc_ecn_enable) {
             *p = clamp(*p, 0, 1);
         }
@@ -3353,6 +3357,7 @@ module_param_cb(kcc_kf_discount_den, &kcc_param_ops, &kcc_kf_discount_den, 0644)
 module_param_cb(kcc_probe_bw_up_limit, &kcc_param_ops, &kcc_probe_bw_up_limit, 0644);
 module_param_cb(kcc_drain_and_or_mode, &kcc_param_ops, &kcc_drain_and_or_mode, 0644);
 module_param_cb(kcc_extra_acked_gain, &kcc_param_ops, &kcc_extra_acked_gain, 0644);
+module_param_cb(kcc_fast_only_thresh_us, &kcc_param_ops, &kcc_fast_only_thresh_us, 0644);
 module_param_cb(kcc_ecn_enable, &kcc_param_ops, &kcc_ecn_enable, 0644);
 module_param_cb(kcc_ecn_backoff_num, &kcc_param_ops, &kcc_ecn_backoff_num, 0644);
 module_param_cb(kcc_ecn_backoff_den, &kcc_param_ops, &kcc_ecn_backoff_den, 0644);
@@ -3364,6 +3369,7 @@ MODULE_PARM_DESC(kcc_kf_discount_den, "KCC Forwarding (KF) discount denominator 
 MODULE_PARM_DESC(kcc_probe_bw_up_limit, "Probe-up exit gated by app send state (0=off, 1=on)");
 MODULE_PARM_DESC(kcc_drain_and_or_mode, "DRAIN exit mode: 1=AND(inflight<=BDP AND 1RTT), 0=OR(BBR-identical)");
 MODULE_PARM_DESC(kcc_extra_acked_gain, "ACK aggregation compensation gain [0,1024], BBR_UNIT=1.0x, 0=disable");
+MODULE_PARM_DESC(kcc_fast_only_thresh_us, "ACK aggregation min_rtt gate in us [0,200000]; 0=gate off (low-RTT peers with batched ACKs)");
 MODULE_PARM_DESC(kcc_ecn_enable, "ECN backoff master switch (0=disabled, 1=enabled)");
 MODULE_PARM_DESC(kcc_ecn_backoff_num, "ECN backoff numerator (default 20, 20/100 = 20% backoff)");
 MODULE_PARM_DESC(kcc_ecn_backoff_den, "ECN backoff denominator (default 100); must be >0");
@@ -4081,7 +4087,8 @@ static void kcc_set_cwnd(struct sock* sk, const struct rate_sample* rs, u32 acke
     target = kcc_bdp(sk, bw, gain, ext);
     if (likely(bw > 0)) {
         /* [T_noise] ACK aggregation compensation (BBRv3 pattern, single):
-         * only on paths where min_rtt >= KCC_FAST_ONLY_THRESH_US (7.5ms).
+         * only on paths where path_rtt >= kcc_fast_only_thresh_us
+         * (default KCC_FAST_ONLY_THRESH_US = 7.5ms; 0 disables the gate).
          * On low-latency paths (<7.5ms) ack silence << RTT, the pipe
          * self-heals and compensation is pure cwnd inflation (user-verified:
          * agg disabled = 0 Retr @840Mbps on 1ms internal link; BBR = 736).
@@ -4094,8 +4101,18 @@ static void kcc_set_cwnd(struct sock* sk, const struct rate_sample* rs, u32 acke
          */
         /* Gate on the LOWER of min_rtt and the estimator.  min_rtt can be
          * raised by G3 or by delayed-ACK samples, which would wrongly
-         * enable aggregation on a sub-7.5ms path -- the very case this
+         * enable aggregation on a sub-threshold path -- the very case this
          * gate exists to protect.
+         *
+         * The threshold is a module parameter (default
+         * KCC_FAST_ONLY_THRESH_US = 7500us); 0 disables the gate.  Use 0
+         * for low-RTT peers that still batch ACKs: whether aggregation is
+         * present depends on how the receiver coalesces ACKs (GRO, delayed
+         * ACK, byte-count ACK), not on the absolute RTT.  Diagnostic
+         * rule of thumb: compare the peer's ACK pattern -- one ACK per
+         * segment vs one ACK per rcv_mss bytes (e.g. xtcp advertises
+         * 1460-byte MSS) -- before tuning this gate.
+         * G3 path-increase detection keeps the compile-time constant.
          */
         {
             u32 path_rtt = kcc->min_rtt_us;
@@ -4103,7 +4120,8 @@ static void kcc_set_cwnd(struct sock* sk, const struct rate_sample* rs, u32 acke
                 path_rtt = min_t(u32, path_rtt,
                     (u32)(ext->x_est >> KCC_SCALE_SHIFT));
             }
-            if (path_rtt >= KCC_FAST_ONLY_THRESH_US) {
+            if (kcc_fast_only_thresh_us <= 0 ||
+                path_rtt >= (u32)kcc_fast_only_thresh_us) {
                 target += kcc_ack_aggregation_cwnd(sk, ext, bw);
             }
         }
@@ -5004,7 +5022,12 @@ static void kcc_update_ack_aggregation(struct sock* sk, const struct rate_sample
     epoch_us = max_t(s64, tcp_stamp_us_delta(tp->delivered_mstamp, ext->ack_epoch_mstamp), 0);
     {
         u64 bw_val = kcc_bw(sk);
-        expected_acked = (u32)min_t(u64, (bw_val * epoch_us) >> BW_SCALE, U32_MAX);
+        if (bw_val != 0 && epoch_us > (~(u64)0) / bw_val) {
+            expected_acked = U32_MAX;
+        }
+        else {
+            expected_acked = (u32)min_t(u64, (bw_val * epoch_us) >> BW_SCALE, U32_MAX);
+        }
     }
 
     if (ext->ack_epoch_acked <= expected_acked ||
@@ -6137,5 +6160,5 @@ MODULE_AUTHOR("PPP PRIVATE NETWORK(TM) X");
 MODULE_AUTHOR("Original BBR: Van Jacobson, Neal Cardwell, Yuchung Cheng, "
     "Soheil Hassas Yeganeh (Google)");
 MODULE_LICENSE("Dual BSD/GPL");
-MODULE_DESCRIPTION("TCP KCC v2.3 - Geodesic congestion control with 3-component RTT model");
-MODULE_VERSION("2.3");
+MODULE_DESCRIPTION("TCP KCC v2.4 - Geodesic congestion control with 3-component RTT model");
+MODULE_VERSION("2.4");
